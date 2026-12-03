@@ -1,0 +1,260 @@
+name: Build KasirKu MiniMart APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install Node dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build web app
+        run: npm run build
+
+      - name: Add Android platform
+        run: npx cap add android
+
+      - name: Sync Capacitor
+        run: npx cap sync android
+
+      - name: Add Bluetooth permissions and native printer bridge
+        shell: bash
+        run: |
+          set -e
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if ! grep -q "android.permission.CAMERA" "$MANIFEST"; then
+            sed -i '/<manifest[^>]*>/a\    <uses-permission android:name="android.permission.CAMERA" />' "$MANIFEST"
+          fi
+          sed -i '/<manifest[^>]*>/a\
+              <uses-permission android:name="android.permission.BLUETOOTH" />\
+              <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />\
+              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />\
+              <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />\
+              <uses-feature android:name="android.hardware.bluetooth" android:required="false" />' "$MANIFEST"
+
+          mkdir -p android/app/src/main/java/id/kasirku/minimart
+          cat > android/app/src/main/java/id/kasirku/minimart/BluetoothClassicPlugin.java <<'JAVA'
+          package id.kasirku.minimart;
+
+          import android.Manifest;
+          import android.bluetooth.BluetoothAdapter;
+          import android.bluetooth.BluetoothDevice;
+          import android.bluetooth.BluetoothSocket;
+          import android.content.Intent;
+          import android.provider.Settings;
+          import android.os.Build;
+          import com.getcapacitor.*;
+          import com.getcapacitor.annotation.*;
+          import org.json.*;
+          import java.io.OutputStream;
+          import java.util.UUID;
+          import java.util.Set;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+
+          @CapacitorPlugin(
+            name = "BluetoothClassic",
+            permissions = {
+              @Permission(alias = "bluetoothConnect", strings = { Manifest.permission.BLUETOOTH_CONNECT })
+            }
+          )
+          public class BluetoothClassicPlugin extends Plugin {
+            private BluetoothSocket socket;
+            private final ExecutorService executor = Executors.newSingleThreadExecutor();
+            private BluetoothAdapter adapter() { return BluetoothAdapter.getDefaultAdapter(); }
+
+            @PluginMethod
+            public void pairedDevices(PluginCall call) {
+              if (Build.VERSION.SDK_INT >= 31 && !getPermissionState("bluetoothConnect").equals(PermissionState.GRANTED)) {
+                requestPermissionForAlias("bluetoothConnect", call, "pairedDevicesPerms");
+                return;
+              }
+              listDevices(call);
+            }
+            @PermissionCallback
+            private void pairedDevicesPerms(PluginCall call) { listDevices(call); }
+            private void listDevices(PluginCall call) {
+              try {
+                BluetoothAdapter a = adapter();
+                if (a == null) { call.reject("HP tidak memiliki Bluetooth"); return; }
+                if (!a.isEnabled()) { call.reject("Aktifkan Bluetooth HP terlebih dahulu"); return; }
+                JSArray arr = new JSArray();
+                Set<BluetoothDevice> devices = a.getBondedDevices();
+                for (BluetoothDevice d : devices) {
+                  JSObject item = new JSObject();
+                  item.put("name", d.getName() == null ? "Printer Bluetooth" : d.getName());
+                  item.put("address", d.getAddress());
+                  arr.put(item);
+                }
+                JSObject result = new JSObject(); result.put("devices", arr); call.resolve(result);
+              } catch (Exception e) { call.reject("Gagal membaca perangkat: " + e.getMessage()); }
+            }
+            @PluginMethod
+            public void connect(PluginCall call) {
+              String address = call.getString("address");
+              if (address == null || address.isEmpty()) { call.reject("Alamat printer kosong"); return; }
+              if (Build.VERSION.SDK_INT >= 31 && !getPermissionState("bluetoothConnect").equals(PermissionState.GRANTED)) {
+                requestPermissionForAlias("bluetoothConnect", call, "connectPerms");
+                return;
+              }
+              connectDevice(call, address);
+            }
+            @PermissionCallback
+            private void connectPerms(PluginCall call) { connectDevice(call, call.getString("address")); }
+            private void connectDevice(PluginCall call, String address) {
+              executor.execute(() -> {
+                try {
+                  BluetoothDevice device = adapter().getRemoteDevice(address);
+                  if (socket != null) { try { socket.close(); } catch (Exception ignored) {} }
+                  socket = device.createRfcommSocketToServiceRecord(UUID.fromString("00001101-0000-1000-8000-00805F9B34FB"));
+                  socket.connect();
+                  JSObject result = new JSObject(); result.put("connected", true); call.resolve(result);
+                } catch (Exception e) { socket = null; call.reject("Koneksi printer gagal: " + e.getMessage()); }
+              });
+            }
+            @PluginMethod
+            public void disconnect(PluginCall call) {
+              try { if (socket != null) socket.close(); socket = null; call.resolve(); }
+              catch (Exception e) { call.reject(e.getMessage()); }
+            }
+            @PluginMethod
+            public void print(PluginCall call) {
+              String text = call.getString("text", "");
+              executor.execute(() -> {
+                try {
+                  if (socket == null || !socket.isConnected()) { call.reject("Printer belum terhubung"); return; }
+                  OutputStream out = socket.getOutputStream();
+                  out.write(new byte[] { 0x1B, 0x40 });
+                  out.write(text.getBytes("UTF-8"));
+                  out.write(new byte[] { 0x0A, 0x0A, 0x0A, 0x1D, 0x56, 0x00 });
+                  out.flush(); call.resolve();
+                } catch (Exception e) { call.reject("Gagal mengirim nota: " + e.getMessage()); }
+              });
+            }
+            @PluginMethod
+            public void openSettings(PluginCall call) {
+              try { getActivity().startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)); call.resolve(); }
+              catch (Exception e) { call.reject(e.getMessage()); }
+            }
+          }
+          JAVA
+
+          cat > android/app/src/main/java/id/kasirku/minimart/MainActivity.java <<'JAVA'
+          package id.kasirku.minimart;
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+          public class MainActivity extends BridgeActivity {
+            @Override
+            public void onCreate(Bundle savedInstanceState) {
+              registerPlugin(BluetoothClassicPlugin.class);
+              super.onCreate(savedInstanceState);
+            }
+          }
+          JAVA
+
+          python3 -m pip install --disable-pip-version-check Pillow
+          python3 scripts/generate-icons.py
+          for pair in "mdpi:48" "hdpi:72" "xhdpi:96" "xxhdpi:144" "xxxhdpi:192"; do
+            density=${pair%%:*}
+            size=${pair##*:}
+            mkdir -p "android/app/src/main/res/mipmap-${density}"
+            cp "assets/icons/kasirku-${size}.png" "android/app/src/main/res/mipmap-${density}/ic_launcher.png"
+            cp "assets/icons/kasirku-${size}.png" "android/app/src/main/res/mipmap-${density}/ic_launcher_round.png"
+            cp "assets/icons/kasirku-${size}.png" "android/app/src/main/res/mipmap-${density}/ic_launcher_foreground.png"
+          done
+
+          mkdir -p android/app/src/main/res/mipmap-anydpi-v26 android/app/src/main/res/values
+          if [ ! -f android/app/src/main/res/values/ic_launcher_background.xml ]; then
+            cat > android/app/src/main/res/values/ic_launcher_background.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+            <color name="ic_launcher_background">#0C2337</color>
+          </resources>
+          EOF
+          fi
+          cat > android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+            <background android:drawable="@color/ic_launcher_background" />
+            <foreground android:drawable="@mipmap/ic_launcher_foreground" />
+          </adaptive-icon>
+          EOF
+          cat > android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml <<'EOF'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+            <background android:drawable="@color/ic_launcher_background" />
+            <foreground android:drawable="@mipmap/ic_launcher_foreground" />
+          </adaptive-icon>
+          EOF
+          
+      - name: Configure Maven mirrors to avoid HTTP 429
+        shell: bash
+        run: |
+          cat > gradle-init.gradle <<'GRADLE'
+          gradle.beforeSettings { settings ->
+            settings.pluginManagement.repositories {
+              clear()
+              maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
+              maven { url = uri("https://maven.aliyun.com/repository/google") }
+              maven { url = uri("https://maven.aliyun.com/repository/central") }
+              gradlePluginPortal()
+              google()
+              mavenCentral()
+            }
+            settings.dependencyResolutionManagement.repositories {
+              maven { url = uri("https://maven.aliyun.com/repository/google") }
+              maven { url = uri("https://maven.aliyun.com/repository/central") }
+              google()
+              mavenCentral()
+            }
+          }
+
+          allprojects {
+            buildscript.repositories {
+              clear()
+              maven { url = uri("https://maven.aliyun.com/repository/google") }
+              maven { url = uri("https://maven.aliyun.com/repository/central") }
+              google()
+              mavenCentral()
+            }
+            repositories {
+              clear()
+              maven { url = uri("https://maven.aliyun.com/repository/google") }
+              maven { url = uri("https://maven.aliyun.com/repository/central") }
+              google()
+              mavenCentral()
+            }
+          }
+          GRADLE
+
+      - name: Build APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew --init-script ../gradle-init.gradle --no-daemon --max-workers=2 assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: KasirKu-MiniMart-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
